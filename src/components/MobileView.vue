@@ -1,9 +1,33 @@
 <script setup lang="ts">
-import { onUnmounted, ref, watch, type UnwrapNestedRefs } from 'vue';
+import { computed, onUnmounted, ref, watch, type UnwrapNestedRefs } from 'vue';
 import { Icon } from '@iconify/vue';
 import { display, type Weather } from '../composables/useWeather';
 
-defineProps<{ weather: UnwrapNestedRefs<Weather> }>();
+const props = defineProps<{ weather: UnwrapNestedRefs<Weather> }>();
+
+// The at-a-glance strip shows the first four slots; the kiosk shows them all.
+const STRIP_SLOTS = 4;
+
+// "Next 12 hours" chart: a temperature line over rain-chance bars, in SVG user units.
+const CHART_HOURS = 12;
+const CHART = { width: 326, height: 156, padX: 22, lineTop: 28, lineHeight: 52, barBase: 128, barMax: 40 };
+const chart = computed(() => {
+	const hours = props.weather.hourly.slice(0, CHART_HOURS);
+	if (hours.length < 2) return null;
+	const temps = hours.map((h) => h.temp);
+	const max = Math.max(...temps);
+	const span = max - Math.min(...temps) || 1;
+	const x = (i: number) => CHART.padX + (i * (CHART.width - 2 * CHART.padX)) / (hours.length - 1);
+	const y = (t: number) => CHART.lineTop + ((max - t) / span) * CHART.lineHeight;
+	return {
+		line: hours.map((h, i) => `${x(i)},${y(h.temp)}`).join(' '),
+		// Label every third hour, like the strip below.
+		marks: hours.flatMap((h, i) => (i % 3 === 0 ? [{ x: x(i), y: y(h.temp), temp: h.temp, hour: h.hour }] : [])),
+		bars: hours.flatMap((h, i) =>
+			h.precipitationProbability > 0 ? [{ x: x(i) - 6, height: (h.precipitationProbability / 100) * CHART.barMax }] : []
+		),
+	};
+});
 
 // now:    the big at-a-glance view with a 4-slot strip.
 // hourly: a compact header and an hour-by-hour list for the next 24 hours.
@@ -48,20 +72,26 @@ const rowStyle = (index: number) => ({ '--row': Math.min(index, STAGGER_ROWS) })
 	<div class="h-dvh flex flex-col gap-4 px-4 pt-6 pb-4 text-muted overflow-hidden">
 		<Transition name="view" mode="out-in" :duration="TRANSITION_MS" @enter="onEnter">
 			<div v-if="view === 'now'" key="now" class="grow min-h-0 flex flex-col gap-4">
-				<header class="flex justify-between items-center px-1 text-[20px]">
-					<span class="text-soft">{{ weather.locationName }}</span>
-					<span class="flex items-center gap-3">
-						<span v-if="!weather.isStale" class="flex items-center gap-1 text-[16px] text-faint">
-							<Icon icon="mdi:refresh" class="text-[18px]" />{{ weather.updatedText }}
+				<header class="flex flex-col gap-2 px-1">
+					<div class="flex justify-between items-baseline gap-3">
+						<span class="text-[20px] text-soft">
+							{{ weather.locationName }}<span class="ml-3 text-muted">{{ weather.date }}</span>
 						</span>
-						{{ weather.date }}
-					</span>
+						<span class="text-[24px] text-ink tabular-nums whitespace-nowrap">{{ weather.clock }}</span>
+					</div>
+					<!-- Refresh line: empties over each 15-minute poll; turns amber when stale (the banner below says how old) -->
+					<div class="h-[3px] rounded-full overflow-hidden" :class="weather.isStale ? 'bg-warn' : 'bg-line'">
+						<div
+							v-if="!weather.isStale"
+							class="h-full bg-soft origin-left"
+							:style="{ transform: `scaleX(${weather.refreshRemaining})` }"
+						></div>
+					</div>
 				</header>
 
-				<main class="grow min-h-0 flex flex-col items-center justify-center gap-1">
-					<div class="text-[40px] leading-none text-ink tabular-nums">{{ weather.clock }}</div>
-					<Icon :icon="`wi:${weather.weatherIcon}`" class="text-[112px] text-soft animate-bounce-slow" />
-					<div class="text-[144px] font-extralight leading-[0.9] tracking-tight text-strong">
+				<main class="grow min-h-0 flex flex-col items-center justify-center">
+					<Icon :icon="`wi:${weather.weatherIcon}`" class="text-[88px] text-soft animate-bounce-slow" />
+					<div class="text-[112px] font-extralight leading-[0.9] tracking-tight text-strong">
 						{{ display(weather.currentTemp) }}°
 					</div>
 					<div class="text-[24px] mt-2">{{ weather.weatherLabel }}</div>
@@ -74,10 +104,42 @@ const rowStyle = (index: number) => ({ '--row': Math.min(index, STAGGER_ROWS) })
 					</div>
 				</main>
 
+				<!-- Hidden on short phones, where it would squeeze the current conditions -->
+				<section
+					v-if="chart"
+					class="bg-panel rounded-3xl px-4 pt-3 pb-2 [@media(max-height:720px)]:hidden"
+					aria-labelledby="chart-title"
+				>
+					<h2 id="chart-title" class="text-[18px] text-soft">Next {{ CHART_HOURS }} hours</h2>
+					<svg
+						:viewBox="`0 0 ${CHART.width} ${CHART.height}`"
+						class="block w-full h-auto mt-1"
+						role="img"
+						:aria-label="chart.marks.map((m) => `${m.hour} ${m.temp}°`).join(', ')"
+					>
+						<rect
+							v-for="(bar, i) in chart.bars"
+							:key="i"
+							:x="bar.x"
+							:y="CHART.barBase - bar.height"
+							width="12"
+							:height="bar.height"
+							rx="3"
+							class="fill-rain opacity-75"
+						/>
+						<polyline :points="chart.line" fill="none" stroke-width="2.5" stroke-linejoin="round" class="stroke-soft" />
+						<g v-for="mark in chart.marks" :key="mark.hour">
+							<circle :cx="mark.x" :cy="mark.y" r="3.5" class="fill-strong" />
+							<text :x="mark.x" :y="mark.y - 9" text-anchor="middle" font-size="16" class="fill-strong">{{ mark.temp }}°</text>
+							<text :x="mark.x" :y="CHART.barBase + 20" text-anchor="middle" font-size="15" class="fill-muted">{{ mark.hour }}</text>
+						</g>
+					</svg>
+				</section>
+
 				<div class="bg-panel rounded-3xl px-3 pt-3 pb-3">
 					<div class="grid grid-cols-4 gap-2 text-center">
-						<div v-for="slot in weather.slots" :key="slot.hour" class="flex flex-col items-center">
-							<span class="text-[18px]">{{ slot.hour }}h</span>
+						<div v-for="slot in weather.slots.slice(0, STRIP_SLOTS)" :key="slot.hour" class="flex flex-col items-center">
+							<span class="text-[18px]">{{ slot.hour }}</span>
 							<Icon :icon="`wi:${slot.icon}`" class="text-[40px] text-soft" :aria-label="slot.label" />
 							<span class="text-[26px] leading-tight text-strong">{{ slot.temp }}°</span>
 							<span class="text-[18px] text-rain">{{ slot.precipitationProbability }}%</span>
@@ -128,9 +190,6 @@ const rowStyle = (index: number) => ({ '--row': Math.min(index, STAGGER_ROWS) })
 						<h2 id="forecast-title" class="text-[18px] text-soft">
 							{{ view === 'hourly' ? `Next ${weather.hourly.length} hours` : `Next ${weather.daily.length} days` }}
 						</h2>
-						<span v-if="!weather.isStale" class="ml-auto mr-2 flex items-center gap-1 text-[16px] text-faint">
-							<Icon icon="mdi:refresh" class="text-[18px]" />{{ weather.updatedText }}
-						</span>
 						<button
 							ref="collapseButton"
 							type="button"
@@ -146,10 +205,10 @@ const rowStyle = (index: number) => ({ '--row': Math.min(index, STAGGER_ROWS) })
 						<li
 							v-for="(hour, index) in weather.hourly"
 							:key="hour.hour"
-							class="forecast-row grid grid-cols-[56px_48px_minmax(0,1fr)_56px] items-center gap-x-3 h-16 border-b border-line last:border-b-0"
+							class="forecast-row grid grid-cols-[64px_48px_minmax(0,1fr)_56px] items-center gap-x-3 h-16 border-b border-line last:border-b-0"
 							:style="rowStyle(index)"
 						>
-							<span class="text-[20px] tabular-nums">{{ hour.hour }}:00</span>
+							<span class="text-[20px] tabular-nums whitespace-nowrap">{{ hour.hour }}</span>
 							<Icon :icon="`wi:${hour.icon}`" class="text-[40px] text-soft" :aria-label="hour.label" />
 							<span class="flex items-center gap-2 min-w-0">
 								<span class="pop-bar h-1.5 rounded-full bg-rain shrink-0" :style="{ width: `${hour.precipitationProbability * 0.6}%` }"></span>

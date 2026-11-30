@@ -7,9 +7,9 @@ export const location = { name: 'Toronto', coordinates: [43.6532, -79.3832] };
 const params = {
 	latitude: location.coordinates[0],
 	longitude: location.coordinates[1],
-	current: ['temperature_2m', 'weather_code', 'wind_speed_10m', 'is_day'],
+	current: ['temperature_2m', 'weather_code', 'wind_speed_10m', 'is_day', 'apparent_temperature'],
 	hourly: ['temperature_2m', 'weather_code', 'precipitation_probability', 'is_day'],
-	daily: ['temperature_2m_max', 'temperature_2m_min', 'weather_code', 'precipitation_probability_max'],
+	daily: ['temperature_2m_max', 'temperature_2m_min', 'weather_code', 'precipitation_probability_max', 'sunrise', 'sunset'],
 	timezone: 'America/New_York',
 	// A week for the daily forecast; this also lets the slots and hourly list reach past midnight.
 	forecast_days: 7,
@@ -22,8 +22,8 @@ const API_POLL_INTERVAL_MS = 15 * 60 * 1000;
 const CLOCK_POLL_INTERVAL_MS = 1000;
 // Data older than two missed polls is flagged as stale on screen.
 const STALE_AFTER_MS = 2 * API_POLL_INTERVAL_MS + 60 * 1000;
-// Forecast slots: this many hours ahead of the current hour.
-const SLOT_OFFSETS_HOURS = [3, 6, 9, 12];
+// Forecast slots: this many hours ahead of the current hour. The kiosk shows all of them, the phone the first four.
+const SLOT_OFFSETS_HOURS = [3, 6, 9, 12, 15, 18];
 // Hours shown in the expanded hourly forecast (phone layout).
 const HOURLY_HOURS = 24;
 // Night dimming window, in the display's local time (24h clock, start > end wraps midnight).
@@ -40,8 +40,14 @@ export interface Day {
 	precipitationProbability: number;
 }
 
+export interface SunEvent {
+	kind: 'sunrise' | 'sunset';
+	// Clock time in the location's timezone ("7:21 AM").
+	time: string;
+}
+
 export interface Slot {
-	// Hour of day in the location's timezone, zero-padded ("15").
+	// Hour of day in the location's timezone ("3 PM").
 	hour: string;
 	icon: string;
 	label: string;
@@ -58,7 +64,9 @@ function iconFor(code: number, isDay: boolean): string {
 	return !isDay && state.nightIcon ? state.nightIcon : state.icon;
 }
 
-const timeFormat: Intl.DateTimeFormatOptions = { hour: '2-digit', minute: '2-digit', hour12: false };
+// en-US gives "9:49 PM" on every device, whatever its locale.
+const TIME_LOCALE = 'en-US';
+const timeFormat: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit', hour12: true };
 
 /** Polls Open-Meteo and exposes everything the kiosk and phone layouts show. */
 export function useWeather() {
@@ -66,6 +74,9 @@ export function useWeather() {
 	const weatherLabel = ref('');
 	const currentTemp = ref<number | null>(null);
 	const currentWindSpeed = ref<number | null>(null);
+	const feelsLike = ref<number | null>(null);
+	// Today's and tomorrow's sunrise and sunset, in order.
+	const sunTimes = ref<{ kind: SunEvent['kind']; at: Date }[]>([]);
 	const dailyTempMax = ref<number | null>(null);
 	const dailyTempMin = ref<number | null>(null);
 	const slots = ref<Slot[]>([]);
@@ -91,6 +102,7 @@ export function useWeather() {
 			weatherLabel.value = stateFor(code).label;
 			currentTemp.value = Math.round(current.variables(0)!.value());
 			currentWindSpeed.value = Math.round(current.variables(2)!.value());
+			feelsLike.value = Math.round(current.variables(4)!.value());
 
 			const hourlyStart = Number(hourlyData.time());
 			const hourlyInterval = hourlyData.interval();
@@ -105,7 +117,7 @@ export function useWeather() {
 				// Shifted into the location's timezone, so read it back with UTC getters.
 				const time = new Date((hourlyStart + i * hourlyInterval + utcOffsetSeconds) * 1000);
 				return {
-					hour: String(time.getUTCHours()).padStart(2, '0'),
+					hour: time.toLocaleTimeString(TIME_LOCALE, { hour: 'numeric', hour12: true, timeZone: 'UTC' }),
 					icon: iconFor(hourlyCode[i], hourlyIsDay[i] === 1),
 					label: stateFor(hourlyCode[i]).label,
 					temp: Math.round(hourlyTemp[i]),
@@ -127,6 +139,15 @@ export function useWeather() {
 			const dailyMin = dailyData.variables(1)!.valuesArray()!;
 			const dailyCode = dailyData.variables(2)!.valuesArray()!;
 			const dailyPop = dailyData.variables(3)!.valuesArray()!;
+			// Sunrise and sunset come as int64 unix seconds, one per day.
+			const sunrise = dailyData.variables(4)!;
+			const sunset = dailyData.variables(5)!;
+			sunTimes.value = [0, 1]
+				.filter((i) => i < sunrise.valuesInt64Length())
+				.flatMap((i) => [
+					{ kind: 'sunrise' as const, at: new Date(Number(sunrise.valuesInt64(i)) * 1000) },
+					{ kind: 'sunset' as const, at: new Date(Number(sunset.valuesInt64(i)) * 1000) },
+				]);
 			daily.value = Array.from(dailyMax, (max, i) => {
 				// Shifted into the location's timezone, so read it back in UTC.
 				const time = new Date((dailyStart + i * dailyInterval + utcOffsetSeconds) * 1000);
@@ -151,7 +172,21 @@ export function useWeather() {
 		}
 	}
 
-	const clock = computed(() => now.value.toLocaleTimeString([], timeFormat));
+	const clock = computed(() => now.value.toLocaleTimeString(TIME_LOCALE, timeFormat));
+
+	const nextSunEvent = computed<SunEvent | null>(() => {
+		const next = sunTimes.value.find((e) => e.at > now.value);
+		// In the location's timezone, like the forecast hours.
+		const time = next?.at.toLocaleTimeString(TIME_LOCALE, { ...timeFormat, timeZone: params.timezone });
+		return next && time ? { kind: next.kind, time } : null;
+	});
+
+	// 1 right after a refresh, falling to 0 when the next poll is due.
+	const refreshRemaining = computed(() =>
+		lastUpdated.value === null
+			? 0
+			: Math.min(1, Math.max(0, 1 - (now.value.getTime() - lastUpdated.value.getTime()) / API_POLL_INTERVAL_MS))
+	);
 
 	const date = computed(() =>
 		now.value.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })
@@ -165,7 +200,7 @@ export function useWeather() {
 
 	const updatedText = computed(() => {
 		if (lastUpdated.value === null) return lastFetchFailed.value ? 'No data' : 'Loading';
-		const time = lastUpdated.value.toLocaleTimeString([], timeFormat);
+		const time = lastUpdated.value.toLocaleTimeString(TIME_LOCALE, timeFormat);
 		if (!isStale.value) return time;
 		const minutes = Math.round((now.value.getTime() - lastUpdated.value.getTime()) / 60000);
 		return minutes < 120 ? `${minutes} min old` : `${Math.round(minutes / 60)} h old`;
@@ -198,6 +233,9 @@ export function useWeather() {
 		weatherLabel,
 		currentTemp,
 		currentWindSpeed,
+		feelsLike,
+		nextSunEvent,
+		refreshRemaining,
 		dailyTempMax,
 		dailyTempMin,
 		slots,
