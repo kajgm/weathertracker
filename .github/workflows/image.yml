@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: read
+  packages: write
 
 concurrency:
   group: image-${{ github.ref }}
@@ -34,10 +35,9 @@ jobs:
       - run: npm run lint
 
   image:
-    if: github.event_name == 'pull_request'
     needs: lint
     runs-on: ubuntu-latest
-    steps: &steps
+    steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -85,13 +85,3 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-
-  # The same steps with push rights, kept out of PR runs because those run PR code.
-  publish:
-    if: github.event_name != 'pull_request'
-    needs: lint
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps: *steps
